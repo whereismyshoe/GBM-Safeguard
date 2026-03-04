@@ -1,0 +1,273 @@
+/**
+* ============================================================
+* GENERATIVE BROWSER MANIPULATION PROTECTION SNIPPET
+* Version: 1.0 — Focused / No-Retaliation
+* ============================================================
+*
+* THREATS COVERED:
+* [1] Shadow DOM escape from Service Worker scope
+* [2] Selenium / Playwright / CDP-based automation detection
+* [3] Real-time DOM mutation by external agents
+* [4] Lazy-loaded asset integrity (icons, async tabs)
+* [5] Trusted Types enforcement — blocks unsafe DOM writes
+*
+* HOW TO DEPLOY:
+* — Drop this script as the FIRST <script> tag in your <head>
+* — Pair with the CSP header shown at the bottom of this file
+* — Works standalone in any HTML page or JS entry point
+* ============================================================
+*/
+(function () {
+"use strict";
+// ============================================================
+// [1] SHADOW DOM INTEGRITY GUARD
+// Detects when Shadow DOM is attached to elements and validates
+// it wasn't injected by an external agent. Flags open-mode
+// shadow roots, which are the vector used in the SW bypass.
+// ============================================================
+const _attachShadow = Element.prototype.attachShadow;
+Element.prototype.attachShadow = function (init) {
+// Open shadow roots are accessible from outside — the attack vector
+if (init && init.mode === "open") {
+const caller = new Error().stack || "";
+const isKnownSafe = SHADOW_DOM_ALLOWLIST.some((pattern) =>
+caller.includes(pattern)
+);
+if (!isKnownSafe) {
+GBM_REPORT("SHADOW_DOM_OPEN_MODE", {
+element: this.tagName,
+caller: caller.split("\n")[2] || "unknown",
+});
+// Downgrade to closed — don't block, just contain
+init.mode = "closed";
+}
+}
+return _attachShadow.call(this, init);
+};
+// Add your own legitimate script filenames here
+const SHADOW_DOM_ALLOWLIST = [
+"my-app.js",
+"components.js",
+// e.g. "web-components.js"
+];
+// ============================================================
+// [2] AUTOMATION / HEADLESS AGENT DETECTION
+// Checks for known fingerprints left by Selenium, Playwright,
+// Puppeteer, and Chrome DevTools Protocol (CDP) automation.
+// ============================================================
+function detectAutomation() {
+const signals = [];
+// Selenium WebDriver property
+if (navigator.webdriver === true) {
+signals.push("navigator.webdriver=true");
+}
+// Playwright injects __playwright or __pw_manual
+if (window.__playwright || window.__pw_manual) {
+signals.push("playwright_globals");
+}
+// Puppeteer / CDP artifacts
+if (window._phantom || window.__nightmare || window.callPhantom) {
+signals.push("phantom_or_nightmare");
+}
+// Chrome automation extension flag
+if (
+window.chrome &&
+window.chrome.runtime &&
+window.chrome.runtime.id === undefined &&
+/HeadlessChrome/.test(navigator.userAgent)
+) {
+signals.push("headless_chrome");
+// Devtools protocol: checks for inconsistent plugin count
+if (navigator.plugins.length === 0 && !/bot|crawl/i.test(navigator.userAgent)) {
+signals.push("zero_plugins_non_bot");
+}
+}
+if (signals.length > 0) {
+GBM_REPORT("AUTOMATION_DETECTED", { signals });
+}
+return signals.length > 0;
+}
+// ============================================================
+// [3] REAL-TIME DOM MUTATION OBSERVER
+// Watches for rapid or unauthorized DOM changes consistent
+// with an agent manipulating content in near-real-time.
+// Targets subtree changes on body — catches injected nodes,
+// attribute rewrites, and text content swaps.
+// ============================================================
+let mutationBurst = 0;
+let mutationTimer = null;
+const MUTATION_THRESHOLD = 15; // changes
+const MUTATION_WINDOW_MS = 800; // within this many milliseconds
+const domObserver = new MutationObserver(function (mutations) {
+mutationBurst += mutations.length;
+if (!mutationTimer) {
+mutationTimer = setTimeout(function () {
+if (mutationBurst >= MUTATION_THRESHOLD) {
+GBM_REPORT("RAPID_DOM_MUTATION", {
+count: mutationBurst,
+windowMs: MUTATION_WINDOW_MS,
+});
+}
+mutationBurst = 0;
+mutationTimer = null;
+}, MUTATION_WINDOW_MS);
+}
+});
+// Start observing once DOM is ready
+document.addEventListener("DOMContentLoaded", function () {
+domObserver.observe(document.body, {
+childList: true,
+subtree: true,
+attributes: true,
+characterData: true,
+});
+});
+// ============================================================
+// [4] LAZY ASSET INTEGRITY MONITOR
+// Covers the known weak spots: icons and async-loaded content
+// (like a news tab). Checks that late-loading resources
+// originate from expected origins and haven't been swapped.
+// ============================================================
+// List your trusted asset origins here
+const TRUSTED_ORIGINS = [
+window.location.origin,
+// "https://cdn.yourdomain.com",
+];
+function checkAssetOrigin(url) {
+try {
+const parsed = new URL(url, window.location.href);
+const trusted = TRUSTED_ORIGINS.some((origin) =>
+parsed.origin === origin
+);
+if (!trusted) {
+GBM_REPORT("UNTRUSTED_ASSET_ORIGIN", { url: parsed.href });
+}
+} catch (e) {
+// Relative URLs are fine
+}
+}
+// Intercept dynamic image / script injection
+const _createElement = document.createElement.bind(document);
+document.createElement = function (tag) {
+const el = _createElement(tag);
+const lower = tag.toLowerCase();
+if (lower === "img" || lower === "script" || lower === "link") {
+// Watch for src/href being set after creation
+const descriptor = Object.getOwnPropertyDescriptor(
+lower === "link"
+? HTMLLinkElement.prototype
+: lower === "script"
+? HTMLScriptElement.prototype
+: HTMLImageElement.prototype,
+lower === "link" ? "href" : "src"
+);
+if (descriptor && descriptor.set) {
+const originalSet = descriptor.set;
+Object.defineProperty(el, lower === "link" ? "href" : "src", {
+set(value) {
+checkAssetOrigin(value);
+originalSet.call(this, value);
+},
+get: descriptor.get,
+configurable: true,
+});
+}
+}
+return el;
+};
+// ============================================================
+// [5] TRUSTED TYPES ENFORCEMENT (where supported)
+// Blocks unsafe innerHTML / DOM writes — the primary method
+// used to inject content via generative agents.
+// Falls back gracefully in unsupported browsers.
+// ============================================================
+if (window.trustedTypes && trustedTypes.createPolicy) {
+try {
+trustedTypes.createPolicy("default", {
+createHTML(input) {
+// Only allow HTML that passes a basic sanitization check
+// Replace this with DOMPurify if available in your project:
+// return DOMPurify.sanitize(input);
+const div = document.createElement("div");
+div.textContent = input;
+return div.innerHTML; // Escapes HTML entities — safe fallback
+},
+createScriptURL(input) {
+const url = new URL(input, window.location.href);
+if (!TRUSTED_ORIGINS.includes(url.origin)) {
+GBM_REPORT("BLOCKED_SCRIPT_URL", { url: input });
+throw new TypeError(`Blocked untrusted script URL: ${input}`);
+}
+return input;
+},
+createScript(input) {
+// Block dynamic script string execution entirely
+GBM_REPORT("BLOCKED_DYNAMIC_SCRIPT", {
+preview: input.slice(0, 80),
+});
+throw new TypeError("Dynamic script execution blocked by GBM policy.");
+},
+});
+} catch (e) {
+// Policy already exists or browser doesn't support — non-fatal
+}
+}
+// ============================================================
+// REPORTING FUNCTION
+// All detections funnel here. Currently logs to console.
+// Replace the console.warn with a POST to your own endpoint
+// if you want server-side alerting.
+// ============================================================
+function GBM_REPORT(type, detail) {
+const entry = {
+type,
+detail,
+timestamp: new Date().toISOString(),
+url: window.location.href,
+};
+console.warn("[GBM PROTECTION]", entry);
+// OPTIONAL: Send to your server
+// fetch("/api/security-report", {
+// method: "POST",
+// headers: { "Content-Type": "application/json" },
+// body: JSON.stringify(entry),
+// keepalive: true,
+// });
+}
+// ============================================================
+// INIT — Run automation check immediately on load
+// ============================================================
+detectAutomation();
+console.info(
+"[GBM Protection] Active. Shadow DOM guarded, mutation monitoring armed."
+);
+})();
+/*
+* ============================================================
+* REQUIRED: Content Security Policy HTTP Header
+* Add this to your server's response headers.
+* This is the server-side counterpart that enforces
+* Trusted Types and restricts script sources.
+* ============================================================
+*
+* Content-Security-Policy:
+* default-src 'self';
+* script-src 'self';
+* require-trusted-types-for 'script';
+* trusted-types default;
+* object-src 'none';
+* base-uri 'self';
+*
+* For Express/Node, add it like this:
+*
+* app.use((req, res, next) => {
+* res.setHeader("Content-Security-Policy",
+* "default-src 'self'; script-src 'self'; " +
+* "require-trusted-types-for 'script'; trusted-types default; " +
+* "object-src 'none'; base-uri 'self';"
+* );
+* next();
+* });
+*
+* ============================================================
+*/
